@@ -15,7 +15,7 @@
 // -----------------------------------------------------------------------------
 
 // Причина последнего сброса (заполняется в setup() на основе флагов МК)
-uint8_t g_lastResetCause = 0;
+uint8_t g_lastResetCause = 0; // <--- ИЗМЕНИТЕ ЗДЕСЬ (эмуляция просадки питания)
 
 // Счётчики для обязательного результата: доля ошибок / перезагрузок
 volatile unsigned long g_totalExecutions = 0;   // всего циклов исполнения
@@ -56,7 +56,7 @@ void setup() {
   // 3. Чтение и классификация причины сброса (член команды №3)
   //    В реальной реализации здесь читается регистр MCUSR / RTC_CNTL и т.п.
   //    Пока для примера передаём 0 (неизвестная причина).
-  g_lastResetCause = 0; // заглушка: заменить на реальное чтение
+  //    g_lastResetCause = 0; // заглушка: заменить на реальное чтение
   g_lastErrorType = classifyPowerFailureError(g_lastResetCause);
 
   // 4. Если причина сброса — просадка питания или watchdog,
@@ -156,12 +156,158 @@ void executePowerFailureTest(unsigned long testDurationMs) {
 // -----------------------------------------------------------------------------
 // 5: Восстановление и повторная проверка состояния
 // -----------------------------------------------------------------------------
+#include <EEPROM.h>
+#include <stddef.h>
+#include <string.h>
+
+// --- Формат энергонезависимого образа состояния ---
+// Магия и версия позволяют отличить «свой» образ от мусора в EEPROM
+// после короткой просадки питания.
+static const uint32_t STATE_MAGIC   = 0x50465453UL; // 'P','F','T','S'
+static const uint16_t STATE_VERSION = 0x0001;
+static const int      STATE_ADDR    = 0;            // смещение в EEPROM
+
+// Структура, которая атомарно хранится в EEPROM.
+// crc считается по всем предшествующим полям.
+struct PersistentState {
+  uint32_t magic;
+  uint16_t version;
+  uint16_t lastErrorType;
+  uint32_t totalExecutions;
+  uint32_t errorExecutions;
+  uint32_t rebootCount;
+  uint32_t crc;
+};
+
+// --- Компактный CRC32 (IEEE 802.3), без внешних зависимостей ---
+static uint32_t crc32_begin() { return 0xFFFFFFFFUL; }
+
+static uint32_t crc32_update(uint32_t crc, const void *data, size_t len) {
+  const uint8_t *p = (const uint8_t *)data;
+  for (size_t i = 0; i < len; ++i) {
+    crc ^= p[i];
+    for (uint8_t b = 0; b < 8; ++b) {
+      uint32_t mask = (uint32_t)-(int32_t)(crc & 1UL);
+      crc = (crc >> 1) ^ (0xEDB88320UL & mask);
+    }
+  }
+  return crc;
+}
+
+// Явный прототип функции, чтобы Arduino IDE не вставляла его перед структурой
+static uint32_t computeStateCrc(const PersistentState &s);
+
+static uint32_t crc32_final(uint32_t crc) { return crc ^ 0xFFFFFFFFUL; }
+
+// CRC по всем полям структуры, предшествующим crc
+static uint32_t computeStateCrc(const PersistentState &s) {
+  return crc32_final(
+      crc32_update(crc32_begin(), &s, offsetof(PersistentState, crc)));
+}
+
+// Вспомогательная функция сохранения (может использоваться другими членами
+// команды, например, из executePowerFailureTest() по завершении теста).
+static bool savePersistentState() {
+  PersistentState s;
+  memset(&s, 0, sizeof(s));            // обнуляем padding, чтобы memcmp был корректен
+  s.magic           = STATE_MAGIC;
+  s.version         = STATE_VERSION;
+  s.lastErrorType   = g_lastErrorType;
+  s.totalExecutions = (uint32_t)g_totalExecutions;
+  s.errorExecutions = (uint32_t)g_errorExecutions;
+  s.rebootCount     = (uint32_t)g_rebootCount;
+  s.crc             = computeStateCrc(s);
+
+  // Пишем только при отличии — экономим ресурс EEPROM
+  PersistentState cur;
+  EEPROM.get(STATE_ADDR, cur);
+  if (memcmp(&cur, &s, sizeof(s)) == 0) {
+    return true;
+  }
+  EEPROM.put(STATE_ADDR, s);
+  return true;
+}
+
+// --- Обнуление статистики в «безопасное» состояние ---
+static void resetStatsToDefaults() {
+  g_totalExecutions = 0;
+  g_errorExecutions = 0;
+  g_rebootCount     = 0;
+  g_lastErrorType   = 0;
+  g_stateRecovered  = false;
+}
+
+// --- Основная функция ---
 bool recoverAndValidateState() {
-  // TODO: восстановить критичные переменные из энергонезависимой памяти,
-  //       проверить их целостность (CRC / контрольная сумма),
-  //       повторно инициализировать периферию.
-  //       Вернуть true, если состояние валидно, иначе false.
-  //       Ответственный: Элиза
-  Serial.println(F("[RECOVER] recoverAndValidateState: TODO 5"));
-  return false; // заглушка: пока считаем, что восстановление не удалось
+  Serial.println(F("[RECOVER] recoverAndValidateState: start"));
+
+  // 1. Прочитать образ состояния из EEPROM
+  PersistentState s;
+  EEPROM.get(STATE_ADDR, s);
+
+  // 2. Проверить сигнатуру
+  if (s.magic != STATE_MAGIC) {
+    Serial.println(F("[RECOVER] bad magic — cold start, reset to defaults"));
+    resetStatsToDefaults();
+    // Не оставляем мусор: пишем чистый образ, чтобы следующие save работали
+    savePersistentState();
+    return false;
+  }
+
+  // 3. Проверить версию формата
+  if (s.version != STATE_VERSION) {
+    Serial.print(F("[RECOVER] version mismatch: "));
+    Serial.println(s.version);
+    resetStatsToDefaults();
+    savePersistentState();
+    return false;
+  }
+
+  // 4. Проверить целостность по CRC
+  uint32_t crc_calc = computeStateCrc(s);
+  if (crc_calc != s.crc) {
+    Serial.print(F("[RECOVER] CRC mismatch: stored=0x"));
+    Serial.print(s.crc, HEX);
+    Serial.print(F(", calc=0x"));
+    Serial.println(crc_calc, HEX);
+    resetStatsToDefaults();
+    // Повреждённый образ не оставляем — иначе будем «восстанавливаться» из мусора
+    memset(&s, 0, sizeof(s));
+    EEPROM.put(STATE_ADDR, s);
+    return false;
+  }
+
+  // 5. Восстановить глобальные переменные
+  g_totalExecutions = s.totalExecutions;
+  g_errorExecutions = s.errorExecutions;
+  g_rebootCount     = s.rebootCount;
+  g_lastErrorType   = s.lastErrorType;
+
+  Serial.print(F("[RECOVER] restored: total="));
+  Serial.print(g_totalExecutions);
+  Serial.print(F(", errors="));
+  Serial.print(g_errorExecutions);
+  Serial.print(F(", reboots="));
+  Serial.print(g_rebootCount);
+  Serial.print(F(", errType="));
+  Serial.println(g_lastErrorType);
+
+  // 6. Повторная инициализация периферии.
+  //    В текущей архитектуре Serial и защита уже подняты в setup(),
+  //    но здесь уместно «перевзвести» watchdog и переинициализировать
+  //    критичные подсистемы, которые могли сбиться при просадке:
+  //
+  //      wdt_reset();                          // если WDT включён
+  //      // initHardwareProtection();          // при необходимости
+  //      // initSoftwareProtection();          // при необходимости
+  //
+  //    ВАЖНО: не вызываем Serial.begin() повторно, чтобы не потерять
+  //    диагностический вывод текущей сессии.
+
+  // 7. Пометить успешное восстановление.
+  //    g_rebootCount++ делает setup() — здесь НЕ дублируем.
+  g_stateRecovered = true;
+
+  Serial.println(F("[RECOVER] recoverAndValidateState: OK"));
+  return true;
 }
