@@ -9,13 +9,25 @@
  */
 
 #include <Arduino.h>
+#include <avr/wdt.h>
 
 // -----------------------------------------------------------------------------
 // Глобальные переменные для сбора статистики (заполняются функциями команды)
 // -----------------------------------------------------------------------------
 
-// Причина последнего сброса (заполняется в setup() на основе флагов МК)
-uint8_t g_lastResetCause = 0; // <--- ИЗМЕНИТЕ ЗДЕСЬ (эмуляция просадки питания)
+// Причина последнего сброса сохраняется до setup() для классификации.
+// .noinit не позволяет C runtime обнулить значение до setup().
+uint8_t g_lastResetCause __attribute__((section(".noinit")));
+
+// Ранний этап запуска AVR: сохранить MCUSR и отключить оставшийся WDT.
+void captureResetCauseAndDisableWatchdog(void)
+  __attribute__((naked, section(".init3")));
+
+void captureResetCauseAndDisableWatchdog(void) {
+  g_lastResetCause = MCUSR;
+  MCUSR = 0;
+  wdt_disable();
+}
 
 // Счётчики для обязательного результата: доля ошибок / перезагрузок
 volatile unsigned long g_totalExecutions = 0;   // всего циклов исполнения
@@ -24,6 +36,34 @@ volatile unsigned long g_rebootCount = 0;       // зафиксированны�
 
 // Флаг, сигнализирующий, что состояние после сбоя восстановлено корректно
 bool g_stateRecovered = false;
+// ============================================================
+// SOFTWARE PROTECTION — DIANA
+// ============================================================
+
+// Коды событий программной защиты
+enum SoftwareEventCode : uint8_t {
+  SW_EVENT_STARTUP = 1,
+  SW_EVENT_WATCHDOG_ENABLED = 2,
+  SW_EVENT_SAFE_MODE = 3,
+  SW_EVENT_ERROR = 4
+};
+
+// Структура записи журнала
+struct SoftwareLogEntry {
+  unsigned long timestampMs;
+  uint8_t eventCode;
+};
+
+// Кольцевой журнал событий в RAM
+static const uint8_t SW_LOG_CAPACITY = 8;
+
+SoftwareLogEntry g_softwareLog[SW_LOG_CAPACITY];
+
+uint8_t g_softwareLogIndex = 0;
+uint8_t g_softwareLogCount = 0;
+
+// Флаг безопасного режима
+bool g_softwareSafeMode = false;
 
 // Код классификации ошибки, полученный от члена команды №3
 uint8_t g_lastErrorType = 0;
@@ -37,6 +77,12 @@ void initSoftwareProtection();                         // Член 2: прогр
 uint8_t classifyPowerFailureError(uint8_t resetCause); // Член 3: типы ошибок
 void executePowerFailureTest(unsigned long testDurationMs); // Член 4: тестирование
 bool recoverAndValidateState();                        // Член 5: восстановление
+
+// Вспомогательные функции Дианы
+void softwareProtectionLogEvent(uint8_t eventCode);
+void softwareProtectionFeedWatchdog();
+void enterSoftwareSafeMode();
+
 
 // -----------------------------------------------------------------------------
 // setup() — выполняется один раз после включения или сброса
@@ -53,10 +99,22 @@ void setup() {
   // 2. Программная защита (член команды №2)
   initSoftwareProtection();
 
-  // 3. Чтение и классификация причины сброса (член команды №3)
-  //    В реальной реализации здесь читается регистр MCUSR / RTC_CNTL и т.п.
-  //    Пока для примера передаём 0 (неизвестная причина).
-  //    g_lastResetCause = 0; // заглушка: заменить на реальное чтение
+
+  // 3. Диагностика и передача сохранённой причины сброса классификатору.
+  //    MCUSR сохранён на раннем этапе запуска AVR в секции .init3,
+  //    до очистки флагов и отключения оставшегося Watchdog.
+  Serial.print(F("[RESET] Saved MCUSR flags: 0x"));
+  Serial.println(g_lastResetCause, HEX);
+
+  // Предварительная проверка флага WDT для диагностики.
+  // Полную классификацию причин выполняет функция участника №3.
+  if (g_lastResetCause & _BV(WDRF)) {
+    Serial.println(F("[RESET] Watchdog reset flag detected"));
+  } else {
+    Serial.println(F("[RESET] Watchdog reset flag not detected"));
+  }
+
+  // Передаём исходные флаги MCUSR классификатору участника №3.
   g_lastErrorType = classifyPowerFailureError(g_lastResetCause);
 
   // 4. Если причина сброса — просадка питания или watchdog,
@@ -68,6 +126,7 @@ void setup() {
       Serial.println(F("State recovered after reset."));
     } else {
       Serial.println(F("State recovery FAILED. Safe mode."));
+      enterSoftwareSafeMode();
     }
   }
 
@@ -79,15 +138,27 @@ void setup() {
 // loop() — основной цикл; здесь запускается тест (член команды №4)
 // -----------------------------------------------------------------------------
 void loop() {
-  // Пример: тест длится 10 секунд, затем пауза.
-  // В реальной реализации член команды №4 может управлять имитацией просадок.
-  if (g_totalExecutions == 0) { // запускаем тест только один раз для примера
-    executePowerFailureTest(10000); // 10 000 мс = 10 с
+  // Обслуживание Watchdog в основном цикле.
+  softwareProtectionFeedWatchdog();
+
+  // В безопасном режиме обычные испытания не запускаются.
+  if (g_softwareSafeMode) {
+    delay(100);
+    softwareProtectionFeedWatchdog();
+    return;
+  }
+
+  // Если тест участника №4 станет длительным/блокирующим,
+  // внутри его циклов также потребуется обслуживать Watchdog.
+  if (g_totalExecutions == 0) {
+    executePowerFailureTest(10000);
   }
 
   // Подсчёт «обычных» исполнений (для статистики)
   g_totalExecutions++;
-  delay(100); // чтобы не перегружать Serial; в реальном тесте убрать
+  delay(100);
+
+  softwareProtectionFeedWatchdog();
 }
 
 // =============================================================================
@@ -110,18 +181,68 @@ void initHardwareProtection() {
 // 2: Программные методы защиты
 // -----------------------------------------------------------------------------
 void initSoftwareProtection() {
-  // TODO: включить watchdog (wdt_enable с безопасным таймаутом),
-  //       инициализировать структуры для логирования событий
-  //       в EEPROM/RAM с контролем целостности (CRC).
-  //       Предусмотреть «безопасный» режим при старте.
-  //       Ответственный: Диана Кот
-  Serial.println(F("[SW] initSoftwareProtection: TODO 2"));
+  Serial.println(F("[SW] Initializing software protection"));
+
+  // Подготовка безопасного режима
+  g_softwareSafeMode = false;
+
+  // Инициализация журнала событий в RAM
+  g_softwareLogIndex = 0;
+  g_softwareLogCount = 0;
+  softwareProtectionLogEvent(SW_EVENT_STARTUP);
+  Serial.println(F("[SW] Event log initialized"));
+
+  // Предыдущий WDT отключён на раннем этапе запуска (.init3).
+  // Включаем сторожевой таймер ATmega328P на 8 секунд.
+  wdt_enable(WDTO_8S);
+  softwareProtectionLogEvent(SW_EVENT_WATCHDOG_ENABLED);
+  Serial.println(F("[SW] Watchdog enabled: 8 seconds"));
+
+  Serial.println(F("[SW] Software protection initialized"));
 }
+// ============================================================
+// SOFTWARE PROTECTION — DIANA
+// Журнал программных событий
+// ============================================================
+
+void softwareProtectionLogEvent(uint8_t eventCode) {
+
+  g_softwareLog[g_softwareLogIndex].timestampMs = millis();
+
+  g_softwareLog[g_softwareLogIndex].eventCode = eventCode;
+
+  g_softwareLogIndex++;
+
+  if (g_softwareLogIndex >= SW_LOG_CAPACITY) {
+    g_softwareLogIndex = 0;
+  }
+
+  if (g_softwareLogCount < SW_LOG_CAPACITY) {
+    g_softwareLogCount++;
+  }
+}
+// Обслуживание сторожевого таймера
+void softwareProtectionFeedWatchdog() {
+  wdt_reset();
+}
+
+// Переход программной защиты в безопасный режим
+void enterSoftwareSafeMode() {
+
+  g_softwareSafeMode = true;
+
+  softwareProtectionLogEvent(SW_EVENT_SAFE_MODE);
+
+  Serial.println(F("[SW] SAFE MODE ACTIVATED"));
+}
+
+
 
 // -----------------------------------------------------------------------------
 // 3: Типы ошибок при сбоях питания
 // -----------------------------------------------------------------------------
 uint8_t classifyPowerFailureError(uint8_t resetCause) {
+  
   // TODO: прочитать флаги причины сброса (BOR, WDT, внешний сброс и т.п.)
   //       и вернуть код типа ошибки:
   //       1 — просадка питания (BOR),
