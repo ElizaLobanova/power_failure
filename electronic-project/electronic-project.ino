@@ -239,6 +239,7 @@ static void resetStatsToDefaults() {
 
 // --- Основная функция ---
 bool recoverAndValidateState() {
+  // Ответственный: Элиза
   Serial.println(F("[RECOVER] recoverAndValidateState: start"));
 
   // 1. Прочитать образ состояния из EEPROM
