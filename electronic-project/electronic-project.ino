@@ -161,13 +161,6 @@ void loop() {
   softwareProtectionFeedWatchdog();
 }
 
-// =============================================================================
-// ФУНКЦИИ-ЗАГЛУШКИ (каждая заменяется реализацией соответствующего члена)
-// =============================================================================
-
-// -----------------------------------------------------------------------------
-// 1: Аппаратные методы защиты
-// -----------------------------------------------------------------------------
 // -----------------------------------------------------------------------------
 // 1: Аппаратные методы защиты
 // Ответственный: Anastasia
@@ -318,26 +311,130 @@ uint8_t classifyPowerFailureError(uint8_t resetCause) {
   return 0;
 }
 
-// ------------
 // -----------------------------------------------------------------------------
 // 4: Методы тестирования сбоев питания
+// Ответственный: Ксения
 // -----------------------------------------------------------------------------
+
+// Вспомогательные прототипы (определения — ниже, в секции №5)
+static bool savePersistentState();
+static uint16_t readVccMv();
+
+// Измерение напряжения питания Vcc через bandgap-источник 1.1 В.
+// Возвращает Vcc в мВ или 0 при ошибке измерения.
+static uint16_t readVccMv() {
+  // REFS0 = 1 (AVcc как опора), MUX[3:0] = 1110 (канал 14, bandgap).
+  ADMUX = _BV(REFS0) | _BV(MUX3) | _BV(MUX2) | _BV(MUX1);
+  delayMicroseconds(200);        // стабилизация мультиплексора
+  ADCSRA |= _BV(ADSC);           // старт преобразования
+  while (ADCSRA & _BV(ADSC)) { } // ожидание
+  uint16_t adc = ADC;
+  if (adc == 0) return 0;
+  // Vcc_mV = 1100 * 1024 / ADC
+  return (uint16_t)((1100UL * 1024UL) / adc);
+}
+
 void executePowerFailureTest(unsigned long testDurationMs) {
-  // TODO: реализовать безопасный тест:
-  //       - имитировать короткие просадки питания (например, через MOSFET
-  //         на макетной плате или программное отключение тактирования);
-  //       - подсчитывать g_totalExecutions и g_errorExecutions;
-  //       - по завершении вывести долю ошибок.
-  //       ВАЖНО: без реальных ключей и секретов, только безопасные сигналы.
-  //       Ответственный:
-  Serial.print(F("[TEST] executePowerFailureTest: TODO 4, duration = "));
+  Serial.print(F("[TEST] executePowerFailureTest: start, duration = "));
   Serial.print(testDurationMs);
   Serial.println(F(" ms"));
 
-  // Примерная заготовка статистики (заменить реальной логикой):
-  // g_errorExecutions += ...;
-}
+  // --- Параметры теста ---
+  const unsigned long ITERATION_DELAY_MS    = 10;   // мс между итерациями
+  const unsigned long SAVE_INTERVAL_MS      = 2000; // период сохранения в EEPROM
+  const uint16_t      VCC_DIP_THRESHOLD_MV  = 3300; // порог реальной просадки
+  const uint8_t       SIMULATED_DIP_PERCENT = 2;    // % имитированных просадок
 
+  // --- Локальные счётчики ---
+  uint32_t localTotal  = 0;
+  uint32_t localErrors = 0;
+  uint32_t localDips   = 0;
+
+  const unsigned long startMs    = millis();
+  unsigned long       lastSaveMs = startMs;
+
+  // LCG для воспроизводимой имитации «случайных» просадок.
+  // На реальном стенде этот блок нужно заменить аппаратной имитацией
+  // (MOSFET-ключ и т.п.). Сейчас он даёт ненулевую статистику ошибок
+  // на здоровом питании — полезно для проверки логики подсчёта.
+  uint32_t lcgState = 0x12345678UL;
+
+  while (millis() - startMs < testDurationMs) {
+    // 1. Обслужить сторожевой таймер (тест длительный).
+    softwareProtectionFeedWatchdog();
+
+    // 2. Измерить Vcc. На здоровом питании ~5000 мВ.
+    uint16_t vcc_mv = readVccMv();
+
+    // 3. «Единица работы»: короткий счётчик, чтобы цикл не оптимизировался.
+    volatile uint32_t work = 0;
+    for (uint16_t i = 0; i < 64; ++i) work += i;
+    (void)work;
+
+    // 4. Учесть попытку исполнения.
+    ++localTotal;
+    ++g_totalExecutions;
+
+    // 5. Классифицировать событие.
+    bool errorDetected = false;
+
+    // 5a. Реальная просадка: Vcc ниже порога.
+    if (vcc_mv != 0 && vcc_mv < VCC_DIP_THRESHOLD_MV) {
+      ++localDips;
+      errorDetected = true;
+    }
+
+    // 5b. Безопасная программная имитация просадки.
+    lcgState = lcgState * 1664525UL + 1013904223UL;
+    uint8_t rnd = (uint8_t)((lcgState >> 16) & 0xFF);
+    if ((rnd % 100) < SIMULATED_DIP_PERCENT) {
+      ++localDips;
+      errorDetected = true;
+    }
+
+    if (errorDetected) {
+      ++localErrors;
+      ++g_errorExecutions;
+    }
+
+    // 6. Периодически сохранять состояние в EEPROM,
+    //    чтобы восстановление после сброса увидело актуальные счётчики.
+    if (millis() - lastSaveMs >= SAVE_INTERVAL_MS) {
+      savePersistentState();
+      lastSaveMs = millis();
+    }
+
+    // 7. Пауза между итерациями (WDT уже обслужен в начале итерации).
+    delay(ITERATION_DELAY_MS);
+  }
+
+  // Финальное сохранение — чтобы статистика была консистентной
+  // даже при сбросе сразу после теста.
+  savePersistentState();
+
+  // --- Печать результатов ---
+  Serial.print(F("[TEST] iterations = "));
+  Serial.print(localTotal);
+  Serial.print(F(", errors = "));
+  Serial.print(localErrors);
+  Serial.print(F(", dips detected = "));
+  Serial.println(localDips);
+
+  // Доля ошибок в % с двумя знаками (целочисленно, без float).
+  if (localTotal > 0) {
+    unsigned long pctX100 = (unsigned long)localErrors * 10000UL / localTotal;
+    Serial.print(F("[TEST] error rate = "));
+    Serial.print(pctX100 / 100);
+    Serial.print('.');
+    if ((pctX100 % 100) < 10) Serial.print('0');
+    Serial.print(pctX100 % 100);
+    Serial.println(F(" %"));
+  } else {
+    Serial.println(F("[TEST] error rate = n/a (no iterations)"));
+  }
+
+  Serial.println(F("[TEST] executePowerFailureTest: done"));
+}
 // -----------------------------------------------------------------------------
 // 5: Восстановление и повторная проверка состояния
 // -----------------------------------------------------------------------------
